@@ -138,7 +138,7 @@ def fetch_binance(ticker, tf):
     h = [float(r[2]) for r in rows]
     l = [float(r[3]) for r in rows]
     c = [float(r[4]) for r in rows]
-    return h, l, c, rows[-1][0] / 1000.0
+    return h, l, c, [r[0] / 1000.0 for r in rows]
 
 
 def fetch_yahoo(ticker, tf):
@@ -156,8 +156,7 @@ def fetch_yahoo(ticker, tf):
         l.append(q["low"][i])
         c.append(q["close"][i])
         t.append(ts[i])
-    h, l, c = h[-CANDLES:], l[-CANDLES:], c[-CANDLES:]
-    return h, l, c, t[-1]
+    return h[-CANDLES:], l[-CANDLES:], c[-CANDLES:], t[-CANDLES:]
 
 
 def get_candles(m, tf):
@@ -165,9 +164,9 @@ def get_candles(m, tf):
     for ticker in m["tickers"]:
         try:
             fn = fetch_binance if m["src"] == "binance" else fetch_yahoo
-            h, l, c, ts = fn(ticker, tf)
+            h, l, c, tl = fn(ticker, tf)
             if len(c) >= 200:
-                return ticker, h, l, c, ts
+                return ticker, h, l, c, tl
             last_err = "мало свечей"
         except Exception as e:
             last_err = "%s %s: %s" % (ticker, tf, e)
@@ -221,14 +220,16 @@ def scan_market(m):
     out = {"label": m["label"], "zones": [], "closed": False, "price": None, "ticker": None}
     for tf in TIMEFRAMES:
         try:
-            ticker, h, l, c, ts = get_candles(m, tf)
+            ticker, h, l, c, tl = get_candles(m, tf)
         except Exception as e:
             ERRORS.append(str(e))
             continue
-        if time.time() - ts > STALE_SEC:
+        if time.time() - tl[-1] > STALE_SEC:
             out["closed"] = True
             return out
         out["ticker"], out["price"] = ticker, c[-1]
+        if tf == "5m":
+            out["path"] = (tl, h, l, c)
         if tf == "15m":
             out["trend"] = trend_of(c, m["scale"])
         for z in scan_series(h, l, c, tf, m["scale"]):
@@ -357,10 +358,60 @@ def pick_alerts(state, results, markets, now):
                 continue
             sent[k] = now
             events.append({"t": now, "m": lab, "s": 1 if z["support"] else 0})
+            state.setdefault("pending", []).append({
+                "t": now, "m": lab, "s": 1 if z["support"] else 0, "lo": z["lo"], "hi": z["hi"],
+                "tf": z["tf"], "sc": scale[lab], "rel": round(z["reliability"])})
             chosen.append(z)
         if chosen:
             out.append((r, chosen))
     return out
+
+
+TFSEC = {"1m": 60, "5m": 300, "15m": 900}
+
+
+def evaluate_pending(state, results, now):
+    """Проверяет, чем закончились прошлые оповещения: отскок (b), пробой (x) или без движения (e)."""
+    paths = {r["label"]: r.get("path") for r in results}
+    score = state.setdefault("score", {})
+    keep = []
+    for p in state.get("pending", []):
+        par = PARAMS[p["tf"]]
+        bounce, brk = par["bounce"] * p["sc"], par["brk"] * p["sc"]
+        window = LOOKAHEAD * TFSEC[p["tf"]]
+        outcome = None
+        path = paths.get(p["m"])
+        if path:
+            tl, h, l, c = path
+            for i in range(len(tl)):
+                if tl[i] < p["t"]:
+                    continue
+                if tl[i] > p["t"] + window:
+                    break
+                if p["s"] == 1:
+                    if c[i] < p["lo"] * (1 - brk):
+                        outcome = "x"
+                        break
+                    if h[i] >= p["hi"] * (1 + bounce):
+                        outcome = "b"
+                        break
+                else:
+                    if c[i] > p["hi"] * (1 + brk):
+                        outcome = "x"
+                        break
+                    if l[i] <= p["lo"] * (1 - bounce):
+                        outcome = "b"
+                        break
+        if outcome is None and now - p["t"] > window + 600:
+            outcome = "e"
+        if outcome is None:
+            keep.append(p)
+            continue
+        sc = score.setdefault(p["m"], {"b": 0, "x": 0, "e": 0, "rs": 0})
+        sc[outcome] += 1
+        if outcome in ("b", "x"):
+            sc["rs"] += p["rel"]
+    state["pending"] = keep
 
 
 def prune_state(state, now):
@@ -368,72 +419,16 @@ def prune_state(state, now):
     state["events"] = [e for e in state.get("events", []) if now - e["t"] < 86400]
     state["zones"] = {k: v for k, v in state.get("zones", {}).items() if now - v["t"] < 86400}
     state["sent"] = {k: t for k, t in state.get("sent", {}).items() if now - t < 2 * COOLDOWN}
+    state["pending"] = [p for p in state.get("pending", []) if now - p["t"] < 2 * 86400]
 
 
 # ---------- тексты ----------
-def ago(sec):
-    sec = int(max(sec, 0))
-    if sec < 90:
-        return "меньше минуты"
-    if sec < 5400:
-        return "%d мин" % round(sec / 60)
-    return "%.1f ч" % (sec / 3600)
-
-
 def build_alert(pairs):
     parts = ["🔔 Цена рядом с сильной зоной"]
     for r, zones in pairs:
         parts.append(market_block(r, zones))
     parts.append("ℹ️ Процент по истории, это не прогноз.")
     return "\n\n".join(parts)
-
-
-def build_stats(state, markets, now):
-    zones = state.get("zones", {})
-    events = state.get("events", [])
-    snap = state.get("snap", {})
-    parts = ["📊 Отчёт за последние 24 часа",
-             "Данные копятся уже %s (старше 24 ч удаляются)" % ago(now - state.get("since", now))]
-    best, best_n, best_z = None, 0, 0
-    for m in markets:
-        lab = m["label"]
-        z24 = [v for v in zones.values() if v["m"] == lab and now - v["t"] <= 86400]
-        s24 = sum(v["s"] for v in z24)
-        e24 = [e for e in events if e["m"] == lab and now - e["t"] <= 86400]
-        es = sum(e["s"] for e in e24)
-        lines = ["━━━━━━━━━━", lab]
-        sn = snap.get(lab)
-        if sn and sn.get("closed"):
-            lines.append("😴 сейчас рынок закрыт")
-        elif sn:
-            lines.append("Сейчас рядом: 🟢 %d поддержек · 🔴 %d сопротивлений" % (sn["s"], sn["r"]))
-        lines.append("За 24 ч сильных зон: 🟢 %d поддержек · 🔴 %d сопротивлений" % (s24, len(z24) - s24))
-        lines.append("Цена подходила к зонам: %d раз (🟢 %d · 🔴 %d)" % (
-            len(e24), es, len(e24) - es))
-        if state.get("fc", {}).get(lab):
-            lines.append(state["fc"][lab])
-        parts.append("\n".join(lines))
-        if (len(e24), len(z24)) > (best_n, best_z):
-            best, best_n, best_z = lab, len(e24), len(z24)
-    if best:
-        parts.append("🏆 Самый активный: %s (подходов %d, зон %d)" % (best, best_n, best_z))
-    else:
-        parts.append("🏆 Самый активный: пока нет данных")
-    return "\n\n".join(parts)
-
-
-def build_alive(state, now, msg_time):
-    runs = state.get("runs", [])
-    prev = runs[-2] if len(runs) > 1 else None
-    runs24 = len([t for t in runs if now - t <= 86400])
-    lines = ["⏰ Бот работает ✅",
-             "Ваша кнопка обработана через %s после нажатия" % ago(now - msg_time),
-             "Предыдущая проверка рынков была %s назад" % (ago(now - prev) if prev else "— (это первый запуск)"),
-             "Запусков за 24 ч: %d (в норме около 96)" % runs24,
-             "",
-             "Бот проверяет рынки каждые 15 минут. Ответ на кнопки приходит с задержкой "
-             "до 15 минут, это нормально. Если ответа нет дольше 40 минут, что-то сломалось."]
-    return "\n".join(lines)
 
 
 # ---------- Telegram ----------
@@ -448,22 +443,6 @@ def tg_send(token, chat_id, text):
                 reply_markup=json.dumps(KEYBOARD))
 
 
-def handle_updates(token, chat_id, state, markets, now):
-    res = tg_call(token, "getUpdates", offset=state.get("offset", 0), timeout=0)
-    for upd in res.get("result", []):
-        state["offset"] = upd["update_id"] + 1
-        msg = upd.get("message")
-        if not msg or str(msg["chat"]["id"]) != str(chat_id):
-            continue
-        text = (msg.get("text") or "").lower()
-        if text.startswith("/start"):
-            tg_send(token, chat_id, "Привет! Внизу две кнопки: «Отчёт» и «Будильник».")
-        elif "отч" in text:
-            tg_send(token, chat_id, build_stats(state, markets, now))
-        elif "будильник" in text or "⏰" in text:
-            tg_send(token, chat_id, build_alive(state, now, msg.get("date", now)))
-
-
 def main():
     token = os.environ["TG_TOKEN"]
     chat_id = os.environ["TG_CHAT_ID"]
@@ -475,12 +454,8 @@ def main():
 
     results = [scan_market(m) for m in MARKETS]
     update_zones(state, results, MARKETS, now)
+    evaluate_pending(state, results, now)
     alerts = [] if force else pick_alerts(state, results, MARKETS, now)
-
-    try:
-        handle_updates(token, chat_id, state, MARKETS, now)
-    except Exception as e:
-        print("кнопки: ошибка", e)
 
     if force:
         text = build_report(results)
