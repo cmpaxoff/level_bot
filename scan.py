@@ -9,11 +9,11 @@ import urllib.request
 # src: binance или yahoo; tickers: пробуются по очереди; scale: размер зон
 # относительно крипты (у форекса движения меньше, поэтому зоны уже)
 MARKETS = [
-    {"label": "₿ BTC/USDT",      "src": "binance", "tickers": ["BTCUSDT"],            "scale": 1.0},
-    {"label": "🥇 Золото XAU/USD", "src": "yahoo",   "tickers": ["XAUUSD=X", "GC=F"],   "scale": 0.5},
-    {"label": "💶 EUR/USD",      "src": "yahoo",   "tickers": ["EURUSD=X"],           "scale": 0.2},
-    {"label": "💷 GBP/USD",      "src": "yahoo",   "tickers": ["GBPUSD=X"],           "scale": 0.2},
-    {"label": "💴 USD/JPY",      "src": "yahoo",   "tickers": ["USDJPY=X"],           "scale": 0.2},
+    {"label": "₿ BTC/USDT",      "name": "BTC/USDT",     "src": "binance", "tickers": ["BTCUSDT"],            "scale": 1.0},
+    {"label": "🥇 Золото XAU/USD", "name": "Gold XAU/USD", "src": "yahoo",   "tickers": ["XAUUSD=X", "GC=F"],   "scale": 0.5},
+    {"label": "💶 EUR/USD",      "name": "EUR/USD",      "src": "yahoo",   "tickers": ["EURUSD=X"],           "scale": 0.2},
+    {"label": "💷 GBP/USD",      "name": "GBP/USD",      "src": "yahoo",   "tickers": ["GBPUSD=X"],           "scale": 0.2},
+    {"label": "💴 USD/JPY",      "name": "USD/JPY",      "src": "yahoo",   "tickers": ["USDJPY=X"],           "scale": 0.2},
 ]
 TIMEFRAMES = ["1m", "5m", "15m"]
 
@@ -39,7 +39,8 @@ PARAMS = {
 ERRORS = []
 COOLDOWN = 4 * 3600   # одну и ту же зону не повторяем 4 часа
 STATE_FILE = "state.json"
-KEYBOARD = {"keyboard": [[{"text": "📊 Отчёт"}, {"text": "⏰ Будильник"}]],
+KEYBOARD = {"keyboard": [[{"text": "📊 Отчёт"}, {"text": "⏰ Будильник"}],
+                         [{"text": "🧮 Риск"}, {"text": "📈 График"}]],
             "resize_keyboard": True, "is_persistent": True}
 
 
@@ -431,7 +432,92 @@ def build_alert(pairs):
     return "\n\n".join(parts)
 
 
+# ---------- графики ----------
+def make_chart(r, m, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from datetime import datetime, timezone
+    tl, h, l, c = r["path"]
+    n = min(150, len(c))
+    tl, h, l, c = tl[-n:], h[-n:], l[-n:], c[-n:]
+    o = [c[0]] + c[:-1]
+    bg, fg = "#0d1117", "#c9d1d9"
+    up, dn = "#2ea043", "#f85149"
+    fig, ax = plt.subplots(figsize=(7, 5), dpi=110)
+    fig.patch.set_facecolor(bg)
+    ax.set_facecolor(bg)
+    span = max(h) - min(l)
+    for i in range(n):
+        col = up if c[i] >= o[i] else dn
+        ax.vlines(i, l[i], h[i], color=col, linewidth=0.8)
+        top, bot = max(o[i], c[i]), min(o[i], c[i])
+        if top - bot < span * 0.0008:
+            top = bot + span * 0.0008
+        ax.vlines(i, bot, top, color=col, linewidth=2.2)
+    pad = span * 0.08
+    ymin, ymax = min(l) - pad, max(h) + pad
+    ax.set_ylim(ymin, ymax)
+    ax.set_xlim(-1, n + n * 0.02)
+    zs = [z for z in r["zones"] if ymin <= z["center"] <= ymax]
+    zs.sort(key=lambda z: -z["reliability"])
+    for z in zs[:6]:
+        col = up if z["support"] else dn
+        ax.axhspan(z["lo"], z["hi"], color=col, alpha=0.22, linewidth=0)
+        ax.axhline(z["center"], color=col, linewidth=0.8, linestyle="--")
+        word = "Поддержка" if z["support"] else "Сопротивление"
+        ax.text(0, z["center"], " %s %s · %d%% · %s" % (word, fmt(z["center"]), round(z["reliability"]), z["tf"]),
+                color=col, fontsize=8, va="bottom", ha="left")
+    ax.axhline(c[-1], color="#8b949e", linewidth=0.8)
+    ax.text(n - 1, c[-1], fmt(c[-1]) + " ", color=fg, fontsize=8, ha="right", va="bottom")
+    ticks = list(range(0, n, max(1, n // 5)))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([datetime.fromtimestamp(tl[i], timezone.utc).strftime("%H:%M") for i in ticks],
+                       color=fg, fontsize=8)
+    ax.tick_params(colors=fg, labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color("#30363d")
+    ax.yaxis.tick_right()
+    ax.set_title("%s · 5m · UTC" % m["name"], color=fg, fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, facecolor=bg)
+    plt.close(fig)
+
+
+def make_charts(results, state, now):
+    os.makedirs("charts", exist_ok=True)
+    stamps = state.setdefault("chart_t", {})
+    for i, m in enumerate(MARKETS):
+        r = results[i]
+        if r["closed"] or not r.get("path"):
+            continue
+        try:
+            make_chart(r, m, "charts/chart_%d.png" % i)
+            stamps[m["label"]] = now
+        except Exception as e:
+            print("график не построен:", m["name"], e)
+
+
 # ---------- Telegram ----------
+def tg_photo(token, chat_id, path, caption):
+    boundary = "----lvl%d" % int(time.time() * 1000)
+    body = bytearray()
+    for name, value in (("chat_id", str(chat_id)), ("caption", caption)):
+        body.extend(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (
+            boundary, name, value)).encode("utf-8"))
+    with open(path, "rb") as f:
+        data = f.read()
+    body.extend(('--%s\r\nContent-Disposition: form-data; name="photo"; filename="chart.png"\r\n'
+                 'Content-Type: image/png\r\n\r\n' % boundary).encode())
+    body.extend(data)
+    body.extend(("\r\n--%s--\r\n" % boundary).encode())
+    url = "https://api.telegram.org/bot%s/sendPhoto" % token
+    req = urllib.request.Request(url, data=bytes(body),
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode())
+
+
 def tg_call(token, method, **params):
     url = "https://api.telegram.org/bot%s/%s" % (token, method)
     return http_json(url, data=urllib.parse.urlencode(params).encode(), timeout=60)
@@ -455,6 +541,7 @@ def main():
     results = [scan_market(m) for m in MARKETS]
     update_zones(state, results, MARKETS, now)
     evaluate_pending(state, results, now)
+    make_charts(results, state, now)
     alerts = [] if force else pick_alerts(state, results, MARKETS, now)
 
     if force:
@@ -463,6 +550,14 @@ def main():
             text += "\n\n⚠️ Ошибок запросов: %d. Первая: %s" % (len(ERRORS), ERRORS[0])
         tg_send(token, chat_id, text)
     elif alerts:
+        idx = {m["label"]: i for i, m in enumerate(MARKETS)}
+        for r, zones in alerts:
+            path = "charts/chart_%d.png" % idx[r["label"]]
+            try:
+                if os.path.exists(path):
+                    tg_photo(token, chat_id, path, "%s · график с зонами" % r["label"])
+            except Exception as e:
+                print("фото не отправлено:", e)
         tg_send(token, chat_id, build_alert(alerts))
     elif ERRORS and all(r["price"] is None and not r["closed"] for r in results):
         if now - state.get("err_t", 0) > 6 * 3600:
