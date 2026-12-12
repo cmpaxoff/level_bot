@@ -3,14 +3,46 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: level-scan
+  cancel-in-progress: false
 jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scan.py
+      - name: Load state
+        run: |
+          rc=0
+          git ls-remote --exit-code --heads origin state > /dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch --depth=1 origin state
+            git show FETCH_HEAD:state.json > state.json
+          elif [ "$rc" -eq 2 ]; then
+            echo '{}' > state.json
+          else
+            echo "could not check state branch"
+            exit 1
+          fi
+      - name: Scan
+        run: python3 scan.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+      - name: Save state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir /tmp/st
+          cp state.json /tmp/st/state.json
+          cd /tmp/st
+          git init -q -b state
+          git config user.name "level-bot"
+          git config user.email "level-bot@users.noreply.github.com"
+          git add state.json
+          git commit -qm "state"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" state
