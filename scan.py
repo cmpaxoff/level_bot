@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import urllib.parse
@@ -36,6 +37,10 @@ PARAMS = {
     "15m": {"tol": 0.0030, "bounce": 0.0060, "brk": 0.0020},
 }
 ERRORS = []
+COOLDOWN = 4 * 3600   # одну и ту же зону не повторяем 4 часа
+STATE_FILE = "state.json"
+KEYBOARD = {"keyboard": [[{"text": "📊 Отчёт"}, {"text": "⏰ Будильник"}]],
+            "resize_keyboard": True, "is_persistent": True}
 
 
 # ---------- логика уровней ----------
@@ -241,46 +246,202 @@ def build_report(results):
     return "\n\n".join(parts)
 
 
-def build_alert(results, markets):
+# ---------- состояние (хранится между запусками) ----------
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def zone_key(label, z, scale):
+    side = "s" if z["support"] else "r"
+    return "%s|%s|%d" % (label, side, round(math.log(z["center"]) / (0.002 * scale)))
+
+
+def update_zones(state, results, markets, now):
     scale = {m["label"]: m["scale"] for m in markets}
-    parts = []
+    zones = state.setdefault("zones", {})
+    snap = state.setdefault("snap", {})
+    for r in results:
+        lab = r["label"]
+        if r["closed"]:
+            snap[lab] = {"closed": True}
+            continue
+        if r["price"] is None:
+            continue
+        keys = {}
+        for z in r["zones"]:
+            k = zone_key(lab, z, scale[lab])
+            keys[k] = 1 if z["support"] else 0
+            zones[k] = {"m": lab, "s": keys[k], "t": now}
+        s = sum(keys.values())
+        snap[lab] = {"closed": False, "s": s, "r": len(keys) - s}
+
+
+def pick_alerts(state, results, markets, now):
+    scale = {m["label"]: m["scale"] for m in markets}
+    sent = state.setdefault("sent", {})
+    events = state.setdefault("events", [])
+    out = []
     for r in results:
         if r["closed"] or r["price"] is None:
             continue
-        near = [z for z in r["zones"]
-                if abs(z["dist_pct"]) <= ALERT_DIST * scale[r["label"]]
-                and z["reliability"] >= ALERT_REL]
-        if near:
-            parts.append(market_block(r, near))
-    if not parts:
-        return None
-    return "\n\n".join(["🔔 Цена рядом с сильной зоной"] + parts +
-                       ["ℹ️ Процент по истории, это не прогноз."])
+        lab = r["label"]
+        chosen = []
+        for z in r["zones"]:
+            if abs(z["dist_pct"]) > ALERT_DIST * scale[lab] or z["reliability"] < ALERT_REL:
+                continue
+            k = zone_key(lab, z, scale[lab])
+            if now - sent.get(k, 0) < COOLDOWN:
+                continue
+            sent[k] = now
+            events.append({"t": now, "m": lab, "s": 1 if z["support"] else 0})
+            chosen.append(z)
+        if chosen:
+            out.append((r, chosen))
+    return out
+
+
+def prune_state(state, now):
+    state["runs"] = [t for t in state.get("runs", []) if now - t < 3 * 86400]
+    state["events"] = [e for e in state.get("events", []) if now - e["t"] < 7 * 86400]
+    state["zones"] = {k: v for k, v in state.get("zones", {}).items() if now - v["t"] < 7 * 86400}
+    state["sent"] = {k: t for k, t in state.get("sent", {}).items() if now - t < 2 * COOLDOWN}
+
+
+# ---------- тексты ----------
+def ago(sec):
+    sec = int(max(sec, 0))
+    if sec < 90:
+        return "меньше минуты"
+    if sec < 5400:
+        return "%d мин" % round(sec / 60)
+    return "%.1f ч" % (sec / 3600)
+
+
+def build_alert(pairs):
+    parts = ["🔔 Цена рядом с сильной зоной"]
+    for r, zones in pairs:
+        parts.append(market_block(r, zones))
+    parts.append("ℹ️ Процент по истории, это не прогноз.")
+    return "\n\n".join(parts)
+
+
+def build_stats(state, markets, now):
+    zones = state.get("zones", {})
+    events = state.get("events", [])
+    snap = state.get("snap", {})
+    parts = ["📊 Отчёт по рынкам",
+             "Данные копятся уже %s" % ago(now - state.get("since", now))]
+    best, best_n, best_z = None, 0, 0
+    for m in markets:
+        lab = m["label"]
+        z24 = [v for v in zones.values() if v["m"] == lab and now - v["t"] <= 86400]
+        s24 = sum(v["s"] for v in z24)
+        e_all = [e for e in events if e["m"] == lab]
+        e24 = [e for e in e_all if now - e["t"] <= 86400]
+        es = sum(e["s"] for e in e24)
+        lines = ["━━━━━━━━━━", lab]
+        sn = snap.get(lab)
+        if sn and sn.get("closed"):
+            lines.append("😴 сейчас рынок закрыт")
+        elif sn:
+            lines.append("Сейчас рядом: 🟢 %d поддержек · 🔴 %d сопротивлений" % (sn["s"], sn["r"]))
+        lines.append("За 24 ч сильных зон: 🟢 %d поддержек · 🔴 %d сопротивлений" % (s24, len(z24) - s24))
+        lines.append("Цена подходила к зонам: %d раз (🟢 %d · 🔴 %d), за 7 дней %d" % (
+            len(e24), es, len(e24) - es, len(e_all)))
+        parts.append("\n".join(lines))
+        if (len(e24), len(z24)) > (best_n, best_z):
+            best, best_n, best_z = lab, len(e24), len(z24)
+    if best:
+        parts.append("🏆 Самый активный: %s (подходов %d, зон %d)" % (best, best_n, best_z))
+    else:
+        parts.append("🏆 Самый активный: пока нет данных")
+    return "\n\n".join(parts)
+
+
+def build_alive(state, now, msg_time):
+    runs = state.get("runs", [])
+    prev = runs[-2] if len(runs) > 1 else None
+    runs24 = len([t for t in runs if now - t <= 86400])
+    lines = ["⏰ Бот работает ✅",
+             "Ваша кнопка обработана через %s после нажатия" % ago(now - msg_time),
+             "Предыдущая проверка рынков была %s назад" % (ago(now - prev) if prev else "— (это первый запуск)"),
+             "Запусков за 24 ч: %d (в норме около 96)" % runs24,
+             "",
+             "Бот проверяет рынки каждые 15 минут. Ответ на кнопки приходит с задержкой "
+             "до 15 минут, это нормально. Если ответа нет дольше 40 минут, что-то сломалось."]
+    return "\n".join(lines)
 
 
 # ---------- Telegram ----------
+def tg_call(token, method, **params):
+    url = "https://api.telegram.org/bot%s/%s" % (token, method)
+    return http_json(url, data=urllib.parse.urlencode(params).encode(), timeout=60)
+
+
 def tg_send(token, chat_id, text):
-    url = "https://api.telegram.org/bot%s/sendMessage" % token
     for i in range(0, len(text), 3800):
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text[i:i + 3800]}).encode()
-        http_json(url, data=data, timeout=60)
+        tg_call(token, "sendMessage", chat_id=chat_id, text=text[i:i + 3800],
+                reply_markup=json.dumps(KEYBOARD))
+
+
+def handle_updates(token, chat_id, state, markets, now):
+    res = tg_call(token, "getUpdates", offset=state.get("offset", 0), timeout=0)
+    for upd in res.get("result", []):
+        state["offset"] = upd["update_id"] + 1
+        msg = upd.get("message")
+        if not msg or str(msg["chat"]["id"]) != str(chat_id):
+            continue
+        text = (msg.get("text") or "").lower()
+        if text.startswith("/start"):
+            tg_send(token, chat_id, "Привет! Внизу две кнопки: «Отчёт» и «Будильник».")
+        elif "отч" in text:
+            tg_send(token, chat_id, build_stats(state, markets, now))
+        elif "будильник" in text or "⏰" in text:
+            tg_send(token, chat_id, build_alive(state, now, msg.get("date", now)))
 
 
 def main():
     token = os.environ["TG_TOKEN"]
     chat_id = os.environ["TG_CHAT_ID"]
     force = os.environ.get("FORCE") == "1"
+    now = time.time()
+    state = load_state()
+    state.setdefault("since", now)
+    state.setdefault("runs", []).append(now)
+
     results = [scan_market(m) for m in MARKETS]
-    print("ошибок запросов:", len(ERRORS))
+    update_zones(state, results, MARKETS, now)
+    alerts = [] if force else pick_alerts(state, results, MARKETS, now)
+
+    try:
+        handle_updates(token, chat_id, state, MARKETS, now)
+    except Exception as e:
+        print("кнопки: ошибка", e)
+
     if force:
         text = build_report(results)
         if ERRORS:
             text += "\n\n⚠️ Ошибок запросов: %d. Первая: %s" % (len(ERRORS), ERRORS[0])
         tg_send(token, chat_id, text)
-        return
-    text = build_alert(results, MARKETS)
-    if text:
-        tg_send(token, chat_id, text)
+    elif alerts:
+        tg_send(token, chat_id, build_alert(alerts))
+    elif ERRORS and all(r["price"] is None and not r["closed"] for r in results):
+        if now - state.get("err_t", 0) > 6 * 3600:
+            state["err_t"] = now
+            tg_send(token, chat_id, "⚠️ Не удалось получить данные ни по одному рынку. Первая ошибка: %s" % ERRORS[0])
+
+    prune_state(state, now)
+    save_state(state)
+    print("запусков в журнале:", len(state["runs"]), "ошибок запросов:", len(ERRORS))
 
 
 if __name__ == "__main__":
