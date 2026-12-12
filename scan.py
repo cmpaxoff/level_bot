@@ -174,6 +174,49 @@ def get_candles(m, tf):
     raise RuntimeError(last_err)
 
 
+def trend_of(c, scale):
+    if len(c) < 60:
+        return "flat"
+    fast = sum(c[-20:]) / 20
+    slow = sum(c[-50:]) / 50
+    d = (fast - slow) / slow
+    if d > 0.0005 * scale:
+        return "up"
+    if d < -0.0005 * scale:
+        return "down"
+    return "flat"
+
+
+def forecast_text(r):
+    sup = sorted([z for z in r["zones"] if z["support"]], key=lambda z: abs(z["dist_pct"]))
+    res = sorted([z for z in r["zones"] if not z["support"]], key=lambda z: abs(z["dist_pct"]))
+    cands = sup[:1] + res[:1]
+    tr = {"up": "↗️ тренд вверх", "down": "↘️ тренд вниз", "flat": "➡️ боковик"}[r.get("trend", "flat")]
+    lines = ["🔮 Сценарий (не прогноз): " + tr]
+    if not cands:
+        lines.append("Рядом нет сильных зон, перекоса нет.")
+        return "\n".join(lines)
+    near = min(cands, key=lambda z: abs(z["dist_pct"]))
+    if near["reliability"] < ALERT_REL:
+        lines.append("Ближайшая зона слабая, явного перекоса нет.")
+        return "\n".join(lines)
+    if near["support"]:
+        lines.append("Ближе поддержка %s: ждём отскок вверх. Закрепление ниже %s отменяет сценарий." % (
+            fmt(near["center"]), fmt(near["lo"])))
+        if r.get("trend") == "up":
+            lines.append("Тренд согласуется со сценарием.")
+        elif r.get("trend") == "down":
+            lines.append("Тренд против сценария, риск выше.")
+    else:
+        lines.append("Ближе сопротивление %s: ждём отскок вниз. Закрепление выше %s отменяет сценарий." % (
+            fmt(near["center"]), fmt(near["hi"])))
+        if r.get("trend") == "down":
+            lines.append("Тренд согласуется со сценарием.")
+        elif r.get("trend") == "up":
+            lines.append("Тренд против сценария, риск выше.")
+    return "\n".join(lines)
+
+
 def scan_market(m):
     out = {"label": m["label"], "zones": [], "closed": False, "price": None, "ticker": None}
     for tf in TIMEFRAMES:
@@ -186,11 +229,15 @@ def scan_market(m):
             out["closed"] = True
             return out
         out["ticker"], out["price"] = ticker, c[-1]
+        if tf == "15m":
+            out["trend"] = trend_of(c, m["scale"])
         for z in scan_series(h, l, c, tf, m["scale"]):
             if z["events"] >= MIN_EVENTS:
                 z["scale"] = m["scale"]
                 out["zones"].append(z)
     out["zones"].sort(key=lambda z: (z["reliability"], z["events"]), reverse=True)
+    if out["price"] is not None:
+        out["fc"] = forecast_text(out)
     return out
 
 
@@ -231,6 +278,8 @@ def market_block(r, zones):
         lines.append("— сильных зон рядом нет")
     for z in zones[:PER_MARKET]:
         lines.append(zone_text(z))
+    if r.get("fc"):
+        lines.append(r["fc"])
     return "\n".join(lines)
 
 
@@ -269,10 +318,13 @@ def update_zones(state, results, markets, now):
     scale = {m["label"]: m["scale"] for m in markets}
     zones = state.setdefault("zones", {})
     snap = state.setdefault("snap", {})
+    fc = state.setdefault("fc", {})
+    state["order"] = [m["label"] for m in markets]
     for r in results:
         lab = r["label"]
         if r["closed"]:
             snap[lab] = {"closed": True}
+            fc.pop(lab, None)
             continue
         if r["price"] is None:
             continue
@@ -283,6 +335,8 @@ def update_zones(state, results, markets, now):
             zones[k] = {"m": lab, "s": keys[k], "t": now}
         s = sum(keys.values())
         snap[lab] = {"closed": False, "s": s, "r": len(keys) - s}
+        if r.get("fc"):
+            fc[lab] = r["fc"]
 
 
 def pick_alerts(state, results, markets, now):
@@ -310,9 +364,9 @@ def pick_alerts(state, results, markets, now):
 
 
 def prune_state(state, now):
-    state["runs"] = [t for t in state.get("runs", []) if now - t < 3 * 86400]
-    state["events"] = [e for e in state.get("events", []) if now - e["t"] < 7 * 86400]
-    state["zones"] = {k: v for k, v in state.get("zones", {}).items() if now - v["t"] < 7 * 86400}
+    state["runs"] = [t for t in state.get("runs", []) if now - t < 26 * 3600]
+    state["events"] = [e for e in state.get("events", []) if now - e["t"] < 86400]
+    state["zones"] = {k: v for k, v in state.get("zones", {}).items() if now - v["t"] < 86400}
     state["sent"] = {k: t for k, t in state.get("sent", {}).items() if now - t < 2 * COOLDOWN}
 
 
@@ -338,15 +392,14 @@ def build_stats(state, markets, now):
     zones = state.get("zones", {})
     events = state.get("events", [])
     snap = state.get("snap", {})
-    parts = ["📊 Отчёт по рынкам",
-             "Данные копятся уже %s" % ago(now - state.get("since", now))]
+    parts = ["📊 Отчёт за последние 24 часа",
+             "Данные копятся уже %s (старше 24 ч удаляются)" % ago(now - state.get("since", now))]
     best, best_n, best_z = None, 0, 0
     for m in markets:
         lab = m["label"]
         z24 = [v for v in zones.values() if v["m"] == lab and now - v["t"] <= 86400]
         s24 = sum(v["s"] for v in z24)
-        e_all = [e for e in events if e["m"] == lab]
-        e24 = [e for e in e_all if now - e["t"] <= 86400]
+        e24 = [e for e in events if e["m"] == lab and now - e["t"] <= 86400]
         es = sum(e["s"] for e in e24)
         lines = ["━━━━━━━━━━", lab]
         sn = snap.get(lab)
@@ -355,8 +408,10 @@ def build_stats(state, markets, now):
         elif sn:
             lines.append("Сейчас рядом: 🟢 %d поддержек · 🔴 %d сопротивлений" % (sn["s"], sn["r"]))
         lines.append("За 24 ч сильных зон: 🟢 %d поддержек · 🔴 %d сопротивлений" % (s24, len(z24) - s24))
-        lines.append("Цена подходила к зонам: %d раз (🟢 %d · 🔴 %d), за 7 дней %d" % (
-            len(e24), es, len(e24) - es, len(e_all)))
+        lines.append("Цена подходила к зонам: %d раз (🟢 %d · 🔴 %d)" % (
+            len(e24), es, len(e24) - es))
+        if state.get("fc", {}).get(lab):
+            lines.append(state["fc"][lab])
         parts.append("\n".join(lines))
         if (len(e24), len(z24)) > (best_n, best_z):
             best, best_n, best_z = lab, len(e24), len(z24)
