@@ -139,7 +139,8 @@ def fetch_binance(ticker, tf):
     h = [float(r[2]) for r in rows]
     l = [float(r[3]) for r in rows]
     c = [float(r[4]) for r in rows]
-    return h, l, c, [r[0] / 1000.0 for r in rows]
+    o = [float(r[1]) for r in rows]
+    return h, l, c, [r[0] / 1000.0 for r in rows], o
 
 
 def fetch_yahoo(ticker, tf):
@@ -149,15 +150,17 @@ def fetch_yahoo(ticker, tf):
     res = data["chart"]["result"][0]
     ts = res["timestamp"]
     q = res["indicators"]["quote"][0]
-    h, l, c, t = [], [], [], []
+    h, l, c, t, o = [], [], [], [], []
     for i in range(len(ts)):
-        if q["high"][i] is None or q["low"][i] is None or q["close"][i] is None:
+        if (q["high"][i] is None or q["low"][i] is None or q["close"][i] is None
+                or q["open"][i] is None):
             continue
+        o.append(q["open"][i])
         h.append(q["high"][i])
         l.append(q["low"][i])
         c.append(q["close"][i])
         t.append(ts[i])
-    return h[-CANDLES:], l[-CANDLES:], c[-CANDLES:], t[-CANDLES:]
+    return h[-CANDLES:], l[-CANDLES:], c[-CANDLES:], t[-CANDLES:], o[-CANDLES:]
 
 
 def get_candles(m, tf):
@@ -165,9 +168,9 @@ def get_candles(m, tf):
     for ticker in m["tickers"]:
         try:
             fn = fetch_binance if m["src"] == "binance" else fetch_yahoo
-            h, l, c, tl = fn(ticker, tf)
+            h, l, c, tl, o = fn(ticker, tf)
             if len(c) >= 200:
-                return ticker, h, l, c, tl
+                return ticker, h, l, c, tl, o
             last_err = "мало свечей"
         except Exception as e:
             last_err = "%s %s: %s" % (ticker, tf, e)
@@ -221,7 +224,7 @@ def scan_market(m):
     out = {"label": m["label"], "zones": [], "closed": False, "price": None, "ticker": None}
     for tf in TIMEFRAMES:
         try:
-            ticker, h, l, c, tl = get_candles(m, tf)
+            ticker, h, l, c, tl, o = get_candles(m, tf)
         except Exception as e:
             ERRORS.append(str(e))
             continue
@@ -231,6 +234,8 @@ def scan_market(m):
         out["ticker"], out["price"] = ticker, c[-1]
         if tf == "5m":
             out["path"] = (tl, h, l, c)
+        if tf in ("5m", "15m"):
+            out.setdefault("ohlc", {})[tf] = (tl, o, h, l, c)
         if tf == "15m":
             out["trend"] = trend_of(c, m["scale"])
         for z in scan_series(h, l, c, tf, m["scale"]):
@@ -408,11 +413,106 @@ def evaluate_pending(state, results, now):
         if outcome is None:
             keep.append(p)
             continue
-        sc = score.setdefault(p["m"], {"b": 0, "x": 0, "e": 0, "rs": 0})
+        bucket = state.setdefault("pscore", {}) if p.get("pat") else score
+        sc = bucket.setdefault(p.get("pat") or p["m"], {"b": 0, "x": 0, "e": 0, "rs": 0})
         sc[outcome] += 1
         if outcome in ("b", "x"):
             sc["rs"] += p["rel"]
     state["pending"] = keep
+
+
+def detect_patterns(tl, o, h, l, c, tf, now):
+    """Ищет свечные паттерны на последних закрытых свечах. Возвращает (имя, бычий, индекс)."""
+    out = []
+    n = len(c)
+    sec = TFSEC[tf]
+    look = 6 if tf == "5m" else 3
+    for i in range(max(2, n - look - 1), n):
+        if tl[i] + sec > now:
+            continue
+        rng = h[i] - l[i]
+        if rng <= 0:
+            continue
+        body = abs(c[i] - o[i])
+        upper = h[i] - max(o[i], c[i])
+        lower = min(o[i], c[i]) - l[i]
+        if lower >= 0.6 * rng and body <= 0.3 * rng and upper <= 0.2 * rng:
+            out.append(("pin", True, i))
+        elif upper >= 0.6 * rng and body <= 0.3 * rng and lower <= 0.2 * rng:
+            out.append(("pin", False, i))
+        pb = abs(c[i - 1] - o[i - 1])
+        if c[i - 1] < o[i - 1] and c[i] > o[i] and o[i] <= c[i - 1] and c[i] >= o[i - 1] and body > pb:
+            out.append(("eng", True, i))
+        elif c[i - 1] > o[i - 1] and c[i] < o[i] and o[i] >= c[i - 1] and c[i] <= o[i - 1] and body > pb:
+            out.append(("eng", False, i))
+        r2 = h[i - 2] - l[i - 2]
+        b2 = abs(c[i - 2] - o[i - 2])
+        if r2 > 0 and b2 >= 0.5 * r2 and pb <= 0.3 * b2:
+            mid = (o[i - 2] + c[i - 2]) / 2
+            if c[i - 2] < o[i - 2] and c[i] > o[i] and c[i] > mid:
+                out.append(("star", True, i))
+            elif c[i - 2] > o[i - 2] and c[i] < o[i] and c[i] < mid:
+                out.append(("star", False, i))
+    return out
+
+
+def find_candle_signals(state, results, markets, now):
+    """Свечной паттерн + сильная зона рядом = сигнал."""
+    seen = state.setdefault("cs_seen", {})
+    scale = {m["label"]: m["scale"] for m in markets}
+    out = []
+    for r in results:
+        if r["closed"] or r["price"] is None or not r.get("ohlc"):
+            continue
+        lab = r["label"]
+        sigs = []
+        for tf, (tl, o, h, l, c) in r["ohlc"].items():
+            for name, bull, i in detect_patterns(tl, o, h, l, c, tf, now):
+                if now - (tl[i] + TFSEC[tf]) > 2700:
+                    continue
+                key = "%s|%s|%s|%d|%d" % (lab, tf, name, int(bull), int(tl[i]))
+                if key in seen:
+                    continue
+                cands = [z for z in r["zones"]
+                         if z["reliability"] >= ALERT_REL and l[i] <= z["hi"] and h[i] >= z["lo"]
+                         and ((bull and c[i] >= z["lo"]) or ((not bull) and c[i] <= z["hi"]))]
+                if not cands:
+                    continue
+                z = max(cands, key=lambda zz: (zz["reliability"], zz["events"]))
+                zk = "z|%s|%s" % (zone_key(lab, z, scale[lab]), name)
+                if now - seen.get(zk, 0) < 2 * 3600:
+                    continue
+                seen[key] = now
+                seen[zk] = now
+                state.setdefault("pending", []).append({
+                    "t": now, "m": lab, "s": 1 if bull else 0, "lo": z["lo"], "hi": z["hi"],
+                    "tf": z["tf"], "sc": scale[lab], "rel": round(z["reliability"]), "pat": name})
+                sigs.append({"name": name, "bull": bull, "tf": tf, "ct": tl[i] + TFSEC[tf], "zone": z})
+        if sigs:
+            out.append((r, sigs))
+    return out
+
+
+PAT_TITLE = {
+    ("pin", True): "🔨 Бычий пин-бар", ("pin", False): "🔨 Медвежий пин-бар",
+    ("eng", True): "🟢 Бычье поглощение", ("eng", False): "🔴 Медвежье поглощение",
+    ("star", True): "⭐ Утренняя звезда", ("star", False): "⭐ Вечерняя звезда",
+}
+PAT_SHORT = {"pin": "Пин-бар", "eng": "Поглощение", "star": "Звезда"}
+
+
+def signal_text(r, sig):
+    from datetime import datetime, timezone
+    z = sig["zone"]
+    where = "поддержки" if sig["bull"] else "сопротивления"
+    hint = "⬆️ возможен отскок вверх" if sig["bull"] else "⬇️ возможен отскок вниз"
+    t = datetime.fromtimestamp(sig["ct"], timezone.utc).strftime("%H:%M")
+    return ("🕯 Свечной сигнал · %s · цена %s\n%s у %s %s\n"
+            "   зона: надёжность %d%% · подходов %d · %s\n"
+            "   свеча %s закрылась в %s UTC\n   %s\n"
+            "ℹ️ Это не прогноз, результат бот проверит и покажет в отчёте.") % (
+        r["label"], fmt(r["price"]), PAT_TITLE[(sig["name"], sig["bull"])], where, fmt(z["center"]),
+        round(z["reliability"]), z["events"], z["tf"], sig["tf"], t, hint)
 
 
 def prune_state(state, now):
@@ -421,6 +521,7 @@ def prune_state(state, now):
     state["zones"] = {k: v for k, v in state.get("zones", {}).items() if now - v["t"] < 86400}
     state["sent"] = {k: t for k, t in state.get("sent", {}).items() if now - t < 2 * COOLDOWN}
     state["pending"] = [p for p in state.get("pending", []) if now - p["t"] < 2 * 86400]
+    state["cs_seen"] = {k: t for k, t in state.get("cs_seen", {}).items() if now - t < 6 * 3600}
 
 
 # ---------- тексты ----------
@@ -433,7 +534,7 @@ def build_alert(pairs):
 
 
 # ---------- графики ----------
-def make_chart(r, m, path):
+def make_chart(r, m, path, mark=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -470,6 +571,18 @@ def make_chart(r, m, path):
                 color=col, fontsize=8, va="bottom", ha="left")
     ax.axhline(c[-1], color="#8b949e", linewidth=0.8)
     ax.text(n - 1, c[-1], fmt(c[-1]) + " ", color=fg, fontsize=8, ha="right", va="bottom")
+    if mark:
+        k = None
+        for i in range(n):
+            if tl[i] >= mark[0] - 1:
+                k = i
+                break
+        if k is not None:
+            gold = "#d29922"
+            ax.axvspan(k - 0.7, k + 0.7, color=gold, alpha=0.30, linewidth=0)
+            ax.annotate(mark[1], xy=(k, h[k]), xytext=(k, min(h[k] + pad * 0.7, ymax)),
+                        color=gold, fontsize=9, ha="center",
+                        arrowprops=dict(arrowstyle="->", color=gold))
     ticks = list(range(0, n, max(1, n // 5)))
     ax.set_xticks(ticks)
     ax.set_xticklabels([datetime.fromtimestamp(tl[i], timezone.utc).strftime("%H:%M") for i in ticks],
@@ -543,13 +656,14 @@ def main():
     evaluate_pending(state, results, now)
     make_charts(results, state, now)
     alerts = [] if force else pick_alerts(state, results, MARKETS, now)
+    csigs = [] if force else find_candle_signals(state, results, MARKETS, now)
 
     if force:
         text = build_report(results)
         if ERRORS:
             text += "\n\n⚠️ Ошибок запросов: %d. Первая: %s" % (len(ERRORS), ERRORS[0])
         tg_send(token, chat_id, text)
-    elif alerts:
+    elif alerts or csigs:
         idx = {m["label"]: i for i, m in enumerate(MARKETS)}
         for r, zones in alerts:
             path = "charts/chart_%d.png" % idx[r["label"]]
@@ -558,7 +672,20 @@ def main():
                     tg_photo(token, chat_id, path, "%s · график с зонами" % r["label"])
             except Exception as e:
                 print("фото не отправлено:", e)
-        tg_send(token, chat_id, build_alert(alerts))
+        if alerts:
+            tg_send(token, chat_id, build_alert(alerts))
+        for r, sigs in csigs:
+            i = idx[r["label"]]
+            for sig in sigs:
+                text = signal_text(r, sig)
+                try:
+                    os.makedirs("sigcharts", exist_ok=True)
+                    p = "sigcharts/sig_%d.png" % i
+                    make_chart(r, MARKETS[i], p, mark=(sig["ct"] - TFSEC[sig["tf"]], PAT_SHORT[sig["name"]]))
+                    tg_photo(token, chat_id, p, text)
+                except Exception as e:
+                    print("фото сигнала не отправлено:", e)
+                    tg_send(token, chat_id, text)
     elif ERRORS and all(r["price"] is None and not r["closed"] for r in results):
         if now - state.get("err_t", 0) > 6 * 3600:
             state["err_t"] = now
