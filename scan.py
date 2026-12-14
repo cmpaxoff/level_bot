@@ -5,6 +5,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import liquidity
+
 # ---------- ВАШИ РЫНКИ (можно менять) ----------
 # src: binance или yahoo; tickers: пробуются по очереди; scale: размер зон
 # относительно крипты (у форекса движения меньше, поэтому зоны уже)
@@ -140,7 +142,8 @@ def fetch_binance(ticker, tf):
     l = [float(r[3]) for r in rows]
     c = [float(r[4]) for r in rows]
     o = [float(r[1]) for r in rows]
-    return h, l, c, [r[0] / 1000.0 for r in rows], o
+    v = [float(r[5]) for r in rows]
+    return h, l, c, [r[0] / 1000.0 for r in rows], o, v
 
 
 def fetch_yahoo(ticker, tf):
@@ -150,17 +153,19 @@ def fetch_yahoo(ticker, tf):
     res = data["chart"]["result"][0]
     ts = res["timestamp"]
     q = res["indicators"]["quote"][0]
-    h, l, c, t, o = [], [], [], [], []
+    h, l, c, t, o, v = [], [], [], [], [], []
+    vols = q.get("volume") or []
     for i in range(len(ts)):
         if (q["high"][i] is None or q["low"][i] is None or q["close"][i] is None
                 or q["open"][i] is None):
             continue
         o.append(q["open"][i])
+        v.append((vols[i] or 0) if i < len(vols) else 0)
         h.append(q["high"][i])
         l.append(q["low"][i])
         c.append(q["close"][i])
         t.append(ts[i])
-    return h[-CANDLES:], l[-CANDLES:], c[-CANDLES:], t[-CANDLES:], o[-CANDLES:]
+    return h[-CANDLES:], l[-CANDLES:], c[-CANDLES:], t[-CANDLES:], o[-CANDLES:], v[-CANDLES:]
 
 
 def get_candles(m, tf):
@@ -168,9 +173,9 @@ def get_candles(m, tf):
     for ticker in m["tickers"]:
         try:
             fn = fetch_binance if m["src"] == "binance" else fetch_yahoo
-            h, l, c, tl, o = fn(ticker, tf)
+            h, l, c, tl, o, v = fn(ticker, tf)
             if len(c) >= 200:
-                return ticker, h, l, c, tl, o
+                return ticker, h, l, c, tl, o, v
             last_err = "мало свечей"
         except Exception as e:
             last_err = "%s %s: %s" % (ticker, tf, e)
@@ -224,7 +229,7 @@ def scan_market(m):
     out = {"label": m["label"], "zones": [], "closed": False, "price": None, "ticker": None}
     for tf in TIMEFRAMES:
         try:
-            ticker, h, l, c, tl, o = get_candles(m, tf)
+            ticker, h, l, c, tl, o, v = get_candles(m, tf)
         except Exception as e:
             ERRORS.append(str(e))
             continue
@@ -235,7 +240,7 @@ def scan_market(m):
         if tf == "5m":
             out["path"] = (tl, h, l, c)
         if tf in ("5m", "15m"):
-            out.setdefault("ohlc", {})[tf] = (tl, o, h, l, c)
+            out.setdefault("ohlc", {})[tf] = (tl, o, h, l, c, v)
         if tf == "15m":
             out["trend"] = trend_of(c, m["scale"])
         for z in scan_series(h, l, c, tf, m["scale"]):
@@ -466,7 +471,7 @@ def find_candle_signals(state, results, markets, now):
             continue
         lab = r["label"]
         sigs = []
-        for tf, (tl, o, h, l, c) in r["ohlc"].items():
+        for tf, (tl, o, h, l, c, v) in r["ohlc"].items():
             for name, bull, i in detect_patterns(tl, o, h, l, c, tf, now):
                 if now - (tl[i] + TFSEC[tf]) > 2700:
                     continue
@@ -571,6 +576,12 @@ def make_chart(r, m, path, mark=None):
                 color=col, fontsize=8, va="bottom", ha="left")
     ax.axhline(c[-1], color="#8b949e", linewidth=0.8)
     ax.text(n - 1, c[-1], fmt(c[-1]) + " ", color=fg, fontsize=8, ha="right", va="bottom")
+    blue = "#58a6ff"
+    for lv in r.get("liq", []):
+        if ymin <= lv["p"] <= ymax:
+            ax.axhline(lv["p"], color=blue, linewidth=0.9, linestyle=":")
+            ax.text(n - 1, lv["p"], lv["k"] + " " + fmt(lv["p"]) + " ", color=blue, fontsize=7,
+                    ha="right", va="bottom" if lv["hi"] else "top")
     if mark:
         k = None
         for i in range(n):
@@ -654,16 +665,18 @@ def main():
     results = [scan_market(m) for m in MARKETS]
     update_zones(state, results, MARKETS, now)
     evaluate_pending(state, results, now)
+    liquidity.build(results, MARKETS, now, state)
     make_charts(results, state, now)
     alerts = [] if force else pick_alerts(state, results, MARKETS, now)
     csigs = [] if force else find_candle_signals(state, results, MARKETS, now)
+    sweeps = [] if force else liquidity.find_sweeps(state, results, MARKETS, now)
 
     if force:
         text = build_report(results)
         if ERRORS:
             text += "\n\n⚠️ Ошибок запросов: %d. Первая: %s" % (len(ERRORS), ERRORS[0])
         tg_send(token, chat_id, text)
-    elif alerts or csigs:
+    elif alerts or csigs or sweeps:
         idx = {m["label"]: i for i, m in enumerate(MARKETS)}
         for r, zones in alerts:
             path = "charts/chart_%d.png" % idx[r["label"]]
@@ -682,6 +695,18 @@ def main():
                     os.makedirs("sigcharts", exist_ok=True)
                     p = "sigcharts/sig_%d.png" % i
                     make_chart(r, MARKETS[i], p, mark=(sig["ct"] - TFSEC[sig["tf"]], PAT_SHORT[sig["name"]]))
+                    tg_photo(token, chat_id, p, text)
+                except Exception as e:
+                    print("фото сигнала не отправлено:", e)
+                    tg_send(token, chat_id, text)
+        for r, sigs in sweeps:
+            i = idx[r["label"]]
+            for sig in sigs:
+                text = liquidity.sweep_text(r, sig)
+                try:
+                    os.makedirs("sigcharts", exist_ok=True)
+                    p = "sigcharts/sweep_%d.png" % i
+                    make_chart(r, MARKETS[i], p, mark=(sig["ct"] - 300, "Снятие ликвидности"))
                     tg_photo(token, chat_id, p, text)
                 except Exception as e:
                     print("фото сигнала не отправлено:", e)
