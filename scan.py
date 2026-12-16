@@ -13,9 +13,6 @@ import liquidity
 MARKETS = [
     {"label": "₿ BTC/USDT",      "name": "BTC/USDT",     "src": "binance", "tickers": ["BTCUSDT"],            "scale": 1.0},
     {"label": "🥇 Золото XAU/USD", "name": "Gold XAU/USD", "src": "yahoo",   "tickers": ["XAUUSD=X", "GC=F"],   "scale": 0.5},
-    {"label": "💶 EUR/USD",      "name": "EUR/USD",      "src": "yahoo",   "tickers": ["EURUSD=X"],           "scale": 0.2},
-    {"label": "💷 GBP/USD",      "name": "GBP/USD",      "src": "yahoo",   "tickers": ["GBPUSD=X"],           "scale": 0.2},
-    {"label": "💴 USD/JPY",      "name": "USD/JPY",      "src": "yahoo",   "tickers": ["USDJPY=X"],           "scale": 0.2},
 ]
 TIMEFRAMES = ["1m", "5m", "15m"]
 
