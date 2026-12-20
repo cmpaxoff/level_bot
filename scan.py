@@ -665,7 +665,7 @@ def main():
     liquidity.build(results, MARKETS, now, state)
     make_charts(results, state, now)
     alerts = [] if force else pick_alerts(state, results, MARKETS, now)
-    csigs = [] if force else find_candle_signals(state, results, MARKETS, now)
+        csigs = []
     sweeps = [] if force else liquidity.find_sweeps(state, results, MARKETS, now)
 
     if force:
